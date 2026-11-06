@@ -92,18 +92,22 @@ def now_str():
 
 
 def log(msg, important=False):
+    # 抢票过程保持静音：只记录日志，不发声（important 仅作日志标记）
     line = "[{}] {}".format(now_str(), msg)
     with log_lock:
         log_buffer.append(line)
     print(line, flush=True)
-    if important:
-        _announce(msg)
 
 
-def _announce(msg):
-    """macOS 语音 + 系统通知（尽力而为，失败不影响主流程）。"""
+def _speech_text(msg):
+    """把 12306 等数字串改成逐位朗读，避免被读成“一万二千三百零六”。"""
+    return msg.replace("12306", "幺二三零六")
+
+
+def announce_success(msg):
+    """仅在订票成功时调用：语音 + 系统通知（尽力而为，失败不影响主流程）。"""
     try:
-        subprocess.Popen(["say", msg],
+        subprocess.Popen(["say", _speech_text(msg)],
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except Exception:
         pass
@@ -1042,7 +1046,8 @@ class BookingBot:
                         if ok:
                             set_state(status="success",
                                       message="订票成功，请手动支付")
-                            log("🎉 订票成功！请在 12306 页面/App 手动完成支付", important=True)
+                            log("🎉 订票成功！请在 12306 页面/App 手动完成支付")
+                            announce_success("订票成功，请尽快在 12306 页面或 App 手动完成支付")
                             return
                         else:
                             log("本次下单未成功，候补该车次并放弃直接购买")
