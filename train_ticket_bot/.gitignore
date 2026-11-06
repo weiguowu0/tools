@@ -1,7 +1,16 @@
-# 含隐私 / 登录态，勿提交
+# 隐私/登录态目录：首次启动自动创建（含 config.json 与浏览器登录态），勿提交
+.privacy/
+
+# 兼容旧的隐私文件位置
 config.json
 data/browser_profile/
 data/seat_dialog_dump.json
 
 # 下载的原始数据源（运行时只需 data/stations.json）
 data/station_name.js
+
+# Python 运行环境
+.venv/
+__pycache__/
+*.pyc
+.DS_Store

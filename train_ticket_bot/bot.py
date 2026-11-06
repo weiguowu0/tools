@@ -29,11 +29,12 @@ BASE = os.path.dirname(os.path.abspath(__file__))
 
 
 def _config_dir():
-    """隐私/运行数据目录：默认放在源码目录之外（../config），可用环境变量 TICKET_CONFIG_DIR 覆盖。"""
+    """隐私/运行数据目录：放在源码目录内的 `.privacy/`，首次启动自动创建（已存在则跳过）。
+    可用环境变量 TICKET_CONFIG_DIR 覆盖。"""
     d = os.environ.get("TICKET_CONFIG_DIR")
     if d:
         return os.path.abspath(d)
-    return os.path.abspath(os.path.join(BASE, "..", "config"))
+    return os.path.abspath(os.path.join(BASE, ".privacy"))
 
 
 CONFIG_DIR = _config_dir()
@@ -480,6 +481,9 @@ class BookingBot:
         if not ok:
             log("未自动选中乘车人，请在 Edge 窗口手动勾选后，程序将继续", important=True)
 
+        # 1.5) 在确认页选中「有票的席别」，避免默认落在无票席别上
+        await self._select_seat_type(seat_name)
+
         # 2) 若弹出「选铺/选座」弹窗，尝试关闭（不选则随机分配）
         await self._close_seat_dialog()
 
@@ -542,6 +546,48 @@ class BookingBot:
         except Exception:
             pass
         return False
+
+    async def _select_seat_type(self, seat_name):
+        """在确认页选中「有票的席别」，避免默认落在无票席别（如二等座）上。"""
+        page = self.page
+        aliases = [seat_name]
+        if "硬卧" in seat_name:
+            aliases.append("二等卧")   # 动卧列车的二等卧
+        if "软卧" in seat_name:
+            aliases.append("一等卧")   # 动卧列车的一等卧
+        try:
+            picked = await page.evaluate(
+                """
+                (args) => {
+                  const aliases = args.aliases;
+                  const selects = document.querySelectorAll('select');
+                  for (const sel of selects) {
+                    const opts = Array.from(sel.options);
+                    const texts = opts.map(o => (o.textContent || '').trim());
+                    // 跳过票种下拉（含“成人票”等）
+                    if (texts.some(t => /成人票|儿童票|学生票|残军票/.test(t))) continue;
+                    // 席别下拉：选项含 座/卧
+                    if (!texts.some(t => /座|卧/.test(t))) continue;
+                    for (const opt of opts) {
+                      const t = (opt.textContent || '').trim();
+                      if (aliases.some(a => t.indexOf(a) >= 0)) {
+                        sel.value = opt.value;
+                        sel.dispatchEvent(new Event('change', {bubbles: true}));
+                        return t;
+                      }
+                    }
+                  }
+                  return null;
+                }
+                """,
+                {"aliases": aliases},
+            )
+            if picked:
+                log("已在确认页选择席别: {}".format(picked))
+            else:
+                log("确认页未找到席别下拉（可能席别固定），保持默认")
+        except Exception as e:
+            log("选择席别异常: {}".format(e))
 
     async def _close_seat_dialog(self):
         page = self.page
@@ -786,8 +832,9 @@ class BookingBot:
 
     async def _wait_for_result(self, max_idle_seconds=30, hard_timeout=600):
         """等待出票结果：排队时持续等待；识别出票失败立即返回 False；成功返回 True。"""
-        fail_keys = ("出票失败", "余票不足", "没有足够的余票", "购票失败", "下单失败", "订票失败",
-                     "当前排队人数过多", "已售罄", "无票", "出票超时", "排队超时", "无法预订")
+        # 只匹配真正的订单失败提示（不含确认页静态文案里的“无票/余票不足”等，避免误判）
+        fail_keys = ("出票失败", "没有足够的余票", "购票失败", "下单失败", "订票失败",
+                     "当前排队人数过多", "出票超时", "排队超时")
         page = self.page
         start = time.monotonic()
         last_busy = time.monotonic()   # 最近一次看到「排队/处理中」的时间
