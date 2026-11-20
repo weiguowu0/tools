@@ -227,6 +227,7 @@ class BookingBot:
         self._stop = threading.Event()
         self._loop = None
         self._logging_in = False
+        self._bg_tasks = set()
 
     # ---- 启动 / 停止 ----
     async def _ensure_launched(self):
@@ -415,8 +416,8 @@ class BookingBot:
         return {"ok": True, "trains": trains}
 
     # ---- 页面渲染 + 预订入口 ----
-    async def _render_query(self, from_code, from_name, to_code, to_name, date, train_no=None):
-        page = await self.ensure_page()
+    async def _render_query(self, from_code, from_name, to_code, to_name, date, train_no=None, page=None):
+        page = page or await self.ensure_page()
         await page.evaluate(
             """
             (args) => {
@@ -478,7 +479,7 @@ class BookingBot:
     async def _confirm_and_submit(self, passenger_name, seat_name):
         page = self.page
         log("进入乘车人确认页")
-        await page.wait_for_timeout(800)
+        await page.wait_for_timeout(300)
 
         # 1) 勾选乘车人
         ok = await self._select_passenger(passenger_name)
@@ -517,8 +518,8 @@ class BookingBot:
         # 5) 等待结果：排队 -> 出票 -> 跳转支付页
         return await self._wait_for_result()
 
-    async def _select_passenger(self, name):
-        page = self.page
+    async def _select_passenger(self, name, page=None):
+        page = page or self.page
         strategies = [
             '#normal_passenger_id li:has-text("{}") input[type=checkbox]'.format(name),
             '#normal_passenger_id input[type=checkbox] ~ *:has-text("{}")'.format(name),
@@ -528,7 +529,7 @@ class BookingBot:
                 cb = page.locator(sel).first
                 if await cb.count() > 0:
                     if not await cb.is_checked():
-                        await cb.check(timeout=3000)
+                        await cb.check(timeout=2000)
                     log("已勾选乘车人: {}".format(name))
                     return True
             except Exception:
@@ -544,7 +545,7 @@ class BookingBot:
                     cb = li.locator("input[type=checkbox]").first
                     if await cb.count() > 0:
                         if not await cb.is_checked():
-                            await cb.check(timeout=3000)
+                            await cb.check(timeout=2000)
                         log("已勾选乘车人: {}".format(name))
                         return True
         except Exception:
@@ -651,7 +652,7 @@ class BookingBot:
         """处理「请核对一下信息」选座弹窗：只选 D 座，然后点确认（不勾静音车厢，避免触发温馨提示）。"""
         page = self.page
         try:
-            await page.wait_for_selector("#id-seat-sel", state="visible", timeout=4000)
+            await page.wait_for_selector("#id-seat-sel", state="visible", timeout=2500)
         except Exception:
             return  # 无选座弹窗（卧铺/不支持选座），继续
         log("检测到选座弹窗，自动选座")
@@ -682,7 +683,7 @@ class BookingBot:
         """卧铺选铺弹窗：不选具体铺位（随机分配），直接点确认。"""
         page = self.page
         try:
-            await page.wait_for_selector("#id-bed-sel", state="visible", timeout=4000)
+            await page.wait_for_selector("#id-bed-sel", state="visible", timeout=2500)
         except Exception:
             return  # 无选铺弹窗
         log("检测到选铺弹窗，跳过选铺（随机铺位）")
@@ -883,16 +884,18 @@ class BookingBot:
                 return False
             await asyncio.sleep(1)
 
-    async def _submit_waitlist(self, train, seat, date):
-        """订单失败后，给该车次+席别提交候补（尽力而为，失败不阻断主流程）。"""
-        page = self.page
+    async def _submit_waitlist(self, train, seat, date, passenger=None):
+        """后台异步候补：用独立标签页提交，不阻塞主抢票循环。"""
         seat_prefix = SEAT_DOM.get(seat, "ZE")
+        tab = None
         try:
-            # 回到余票页并渲染该车次
+            tab = await self.ctx.new_page()
+            await tab.goto(LEFT_URL, wait_until="domcontentloaded", timeout=30000)
             await self._render_query(train["from_code"], train["from_station"],
-                                     train["to_code"], train["to_station"], date, train["train_no"])
+                                     train["to_code"], train["to_station"],
+                                     date, train["train_no"], page=tab)
             # 点击「候补」单元格
-            clicked = await page.evaluate(
+            clicked = await tab.evaluate(
                 """
                 (args) => {
                   const train_no = args.train_no, seat = args.seat_prefix + '_';
@@ -900,10 +903,6 @@ class BookingBot:
                   for (const td of tds) {
                     const hbid = td.getAttribute('hbid') || '';
                     if (hbid.indexOf(train_no) >= 0 && hbid.indexOf(seat) >= 0 && (td.textContent || '').indexOf('候补') >= 0) { td.click(); return true; }
-                  }
-                  for (const td of tds) {
-                    const hbid = td.getAttribute('hbid') || '';
-                    if (hbid.indexOf(train_no) >= 0 && (td.textContent || '').indexOf('候补') >= 0) { td.click(); return true; }
                   }
                   return false;
                 }
@@ -913,20 +912,35 @@ class BookingBot:
             if not clicked:
                 log("未找到 {} {} 的候补入口，跳过候补".format(train["code"], seat))
                 return False
-            log("已点击 {} {} 候补入口".format(train["code"], seat))
-            await page.wait_for_timeout(1000)
-            await self._dump_page_text("waitlist")
-            # 点掉可能的确认/提示弹窗
-            await self._dismiss_tips(timeout=3)
-            # 尝试点候补提交按钮
-            if await self._js_click_id("hbSubmit"):
-                log("已点候补提交按钮 #hbSubmit")
-                await page.wait_for_timeout(1000)
-                await self._dump_page_text("waitlist_submit")
-            return True
+            log("已点击 {} {} 候补入口，进入候补确认页".format(train["code"], seat))
+            await tab.wait_for_timeout(800)
+            # 候补确认页：勾选乘车人 + 点「提交订单」
+            if passenger:
+                await self._select_passenger(passenger, page=tab)
+            submitted = False
+            for sel in ['a:has-text("提交订单")', 'button:has-text("提交订单")', 'input[value*="提交订单"]']:
+                try:
+                    btn = tab.locator(sel).first
+                    if await btn.count() > 0 and await btn.is_visible():
+                        await btn.click(timeout=3000)
+                        submitted = True
+                        break
+                except Exception:
+                    continue
+            if submitted:
+                log("已提交 {} {} 候补订单".format(train["code"], seat))
+            else:
+                log("候补确认页未找到「提交订单」，候补可能未提交")
+            return submitted
         except Exception as e:
-            log("候补提交异常: {}".format(e))
+            log("后台候补异常: {}".format(e))
             return False
+        finally:
+            try:
+                if tab is not None:
+                    await tab.close()
+            except Exception:
+                pass
 
     # ---- 主流程：定时 + 监控 + 下单 ----
     async def run(self, config):
@@ -1052,8 +1066,12 @@ class BookingBot:
                         else:
                             log("本次下单未成功，候补该车次并放弃直接购买")
                             gave_up.add(train["code"])
-                            await self._submit_waitlist(train, seat, date)
-                            set_state(status="monitoring", message="继续监控")
+                            # 后台异步候补（独立标签页），不阻塞继续抢其他车次
+                            task = asyncio.ensure_future(
+                                self._submit_waitlist(train, seat, date, passenger))
+                            self._bg_tasks.add(task)
+                            task.add_done_callback(self._bg_tasks.discard)
+                            set_state(status="monitoring", message="继续监控（后台候补中）")
                             await self.ensure_page()
                     else:
                         log("点击预订失败，继续监控")
