@@ -11,7 +11,7 @@
 ## 首次安装
 
 ```bash
-cd train_ticket_bot
+cd train_ticket_12306_mac
 python3 -m venv .venv
 .venv/bin/pip install --upgrade pip
 .venv/bin/pip install flask playwright
@@ -22,7 +22,7 @@ python3 -m venv .venv
 ## 启动
 
 ```bash
-cd train_ticket_bot
+cd train_ticket_12306_mac
 ./start.sh
 ```
 
@@ -57,7 +57,7 @@ cd train_ticket_bot
 ## 文件结构
 
 ```
-train_ticket_bot/
+train_ticket_12306_mac/
 ├── app.py            # Web 界面 + API 入口
 ├── bot.py            # 抢票核心引擎（Playwright + Edge）
 ├── stations.py       # 车站代码表查询

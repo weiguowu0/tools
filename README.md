@@ -4,4 +4,4 @@
 
 ## 工具列表
 
-- [train_ticket_bot](./train_ticket_bot) — 12306 自动订票（macOS 本地运行：扫码登录、定时抢票、自动下单、到支付前停止）
+- [train_ticket_12306_mac](./train_ticket_12306_mac) — 12306 自动订票（macOS 本地运行：扫码登录、定时抢票、自动下单、到支付前停止）
